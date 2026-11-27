@@ -1369,6 +1369,63 @@ async function segmentsToText(segments, options = {}) {
  * 媒体摘要（QQ 表情的 `summary`）会进入模型上下文、也会被拼进「[表情:…]」这类单行标注。
  * 压掉换行/控制字符并限长：否则一条群消息可以用摘要里的换行伪造出新的提示词段落。
  */
+/**
+ * 清理要发给模型的文本：
+ *  - 孤立代理项（截断 emoji 常见）→ 替换成 U+FFFD，避免 JSON 序列化/上游解析出问题
+ *  - 控制字符（除 \n \t）直接去掉
+ *
+ * 2026-11-23：群里曾有历史文本让上游报 "unexpected end of hex escape"，
+ * 之后每一轮都失败。这里在发请求前统一兜底。
+ */
+/**
+ * 群里已知是「鱼」（机器人）的账号。
+ * 数据在 state/known-bots.json，由管理员维护；只用于提示词标注与统计口径，
+ * 不会据此屏蔽消息。
+ */
+const KNOWN_BOTS_FILE = path.join(STATE_DIR, 'known-bots.json');
+let knownBotsCache = { mtimeMs: 0, uins: new Set() };
+
+function isKnownBotUser(userId) {
+  try {
+    const stat = fs.statSync(KNOWN_BOTS_FILE);
+    if (stat.mtimeMs !== knownBotsCache.mtimeMs) {
+      const parsed = JSON.parse(fs.readFileSync(KNOWN_BOTS_FILE, 'utf8'));
+      knownBotsCache = {
+        mtimeMs: stat.mtimeMs,
+        uins: new Set((Array.isArray(parsed?.uins) ? parsed.uins : []).map((x) => String(x))),
+      };
+    }
+  } catch {
+    return false;
+  }
+  return knownBotsCache.uins.has(String(userId ?? ''));
+}
+
+function cleanTextForModel(input) {
+  if (typeof input !== 'string' || !input) return input;
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const n = input.charCodeAt(i + 1);
+      if (n >= 0xdc00 && n <= 0xdfff) {
+        out += input[i] + input[i + 1];
+        i += 1;
+      } else {
+        out += '\uFFFD';
+      }
+      continue;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) {
+      out += '\uFFFD';
+      continue;
+    }
+    if (c < 0x20 && c !== 9 && c !== 10 && c !== 13) continue;
+    out += input[i];
+  }
+  return out;
+}
+
 function sanitizeMediaSummary(value, max = 60) {
   const s = String(value ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
   return s ? truncateText(s, max) : '';
@@ -2289,7 +2346,7 @@ async function main() {
 
     const promptText = buildExtractionPrompt(messages);
     try {
-      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
+      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: cleanTextForModel(promptText) }] });
       if (!accepted.result.ok) {
         log(`黑话提取被拒 (${key}): ${accepted.result.error.code}: ${accepted.result.error.message}`);
         return;
@@ -2352,7 +2409,7 @@ async function main() {
     }
     const promptText = buildResearchPrompt(targets);
     try {
-      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
+      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: cleanTextForModel(promptText) }] });
       if (!accepted.result.ok) {
         log(`黑话研究被拒: ${accepted.result.error.code}: ${accepted.result.error.message}`);
         return;
@@ -2536,7 +2593,10 @@ async function main() {
       '- 先接梗、接情绪，再答内容；能顺着对方的话往下聊就别另起一个答案。',
       '- 要回应某条具体消息（被点名、被问、接上一句）时，用 replyToMessageId 引用那一条；普通接话不引用。',
       '- 偶尔反问一句把话头抛回去，别每条都问。',
-      '- 看到带图/表情包的消息：先接图里的梗（画面、图上的字），别绕回文字话题。'
+      '- 看到带图/表情包的消息：先接图里的梗（画面、图上的字），别绕回文字话题。',
+      '- 上下文里标 [AI] 的是别的机器人：不用学它们说话，也别把它们的话当成群友的反馈。',
+      '- 被怼/被说你错了：先认一句或损自己一句，再顺着往下聊；别解释一大段，别用道歉腔。',
+      '- 圆场别总用同一招：自嘲（"笨鱼认了"）、反调（"谁说我去不了"）、顺杆爬（"你做什么我吃什么"）、转移（"偷得值，这图我收下了"），轮着来。'
     ].join('\n');
     return block + '\n\n' + promptText;
   }
@@ -5107,7 +5167,7 @@ async function main() {
             getActiveMembers: 'qq_get(what="active")',
             setWakeConfig: 'qq_set_wake_config',
             markRead: 'qq_mark_read',
-            memory: 'qq_memory_append / qq_memory_query / qq_memory_remove / qq_memory_clear',
+            memory: 'qq_memory / qq_memory / qq_memory / qq_memory',
             slangQuery: 'qq_slang_query',
             slangSubmit: 'qq_slang_submit',
             getImages: 'qq_get_message_images',
@@ -7087,7 +7147,7 @@ async function main() {
           if (category === 'memberImpression' && !String(extra.target || '').trim()) { sendJson({ ok: false, error: 'memberImpression 需要 extra.target 指定群友名字' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_append' }, 403); return; }
+          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory' }, 403); return; }
           const st = getSocialV2State(key);
           appendMemoryV2(st, category, content, extra);
           sendJson({ ok: true, key, category, content, memory: formatMemoryV2(st) });
@@ -7136,7 +7196,7 @@ async function main() {
             // 而 'toString'/'valueOf' 这类名字会从 Object.prototype 上取到继承来的函数，
             // 往函数对象上写 traits —— JSON.stringify 又会把它整个丢掉（静默数据丢失）。
             if (!Object.prototype.hasOwnProperty.call(st.memberImpressions, oldTarget)) {
-              sendJson({ ok: false, error: '找不到要编辑的群友印象（新印象请用 qq_memory_append 添加）' }, 404);
+              sendJson({ ok: false, error: '找不到要编辑的群友印象（新印象请用 qq_memory 添加）' }, 404);
               return;
             }
             const im = st.memberImpressions[oldTarget];
@@ -7166,7 +7226,7 @@ async function main() {
           if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_query' }, 403); return; }
+          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory' }, 403); return; }
           const st = getSocialV2State(key);
           const raw = {
             activeTopics: Array.isArray(st.activeTopics) ? st.activeTopics.slice(-20) : [],
@@ -7199,7 +7259,7 @@ async function main() {
           if (category !== 'memberImpression' && !content) { sendJson({ ok: false, error: '该类别需要 content 指定要删除的记忆内容' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_remove' }, 403); return; }
+          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory' }, 403); return; }
           const st = getSocialV2State(key);
           if (category === 'activeTopic' && Array.isArray(st.activeTopics)) {
             st.activeTopics = st.activeTopics.filter((t) => String(t?.text ?? '') !== content);
@@ -7220,7 +7280,7 @@ async function main() {
           if (category && !['activeTopic', 'pendingThought', 'memberImpression'].includes(category)) { sendJson({ ok: false, error: 'category 必须是 activeTopic / pendingThought / memberImpression' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_clear' }, 403); return; }
+          if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory' }, 403); return; }
           const st = getSocialV2State(key);
           if (!category || category === 'activeTopic') st.activeTopics = [];
           if (!category || category === 'pendingThought') st.pendingThoughts = [];
@@ -7258,17 +7318,25 @@ async function main() {
           const stForSource = getSocialV2State(key);
           const reflecting = String(stForSource?.lastWakeReason || '') === 'reflect';
           const source = isOwnerConv ? 'owner' : (reflecting ? 'self' : 'group');
-          if ((kind === 'selfnote' || kind === 'impression') && !isOwnerConv && !reflecting) {
-            sendJson({ ok: false, error: '这类记忆（自我认知/对某人的印象）只能在你私聊主人、或自省时写；群里只能记事件和事实' }, 403);
+          // 2026-11-27：群里允许写 selfnote（她自己的感受/判断），但降权、打标签、交给时间衰减；
+          // 对别人的 impression 仍然禁止——那才是真正容易污染的部分。
+          const groupSelfnote = kind === 'selfnote' && !isOwnerConv && !reflecting;
+          if (kind === 'impression' && !isOwnerConv && !reflecting) {
+            sendJson({ ok: false, error: '对别人的“印象”只能在你私聊主人、或自省时写；群里只能记事件、事实和你自己的感受（selfnote）' }, 403);
             return;
           }
+          const baseTags = Array.isArray(body.tags) ? body.tags.map((t) => String(t)) : [];
+          if (groupSelfnote && !baseTags.includes('群内自省')) baseTags.push('群内自省');
           const res = longMemory.note({
             kind,
             text,
             source,
-            tags: Array.isArray(body.tags) ? body.tags : [],
+            tags: baseTags,
+            trust: groupSelfnote ? 50 : null,
             evidence: ev,
-            priority: body.priority,
+            priority: groupSelfnote
+              ? Math.min(50, Number(body.priority) || 45)
+              : body.priority,
             dueAt: Number(body.dueAt) || null,
             convKey: key,
             meaning: body.meaning ? String(body.meaning).slice(0, 160) : null
@@ -8124,6 +8192,8 @@ async function main() {
   // 待应答的提问/审批：convKey -> pending
   const pending = new Map(); // key -> { kind, rpcId, sessionId, ... }
   const agentErrorRetry = new Map(); // key -> { count, at }：上游错误自动重试用
+  const agentFallbackAt = new Map(); // key -> 上次发兜底话的时间（15 分钟冷却，避免被当复读梗）
+  const AGENT_FALLBACK_COOLDOWN_MS = 15 * 60 * 1000;
 
   // QQ 发送队列（顺序发送 + 间隔，避免触发频率限制）
   let sendChain = Promise.resolve();
@@ -10114,7 +10184,7 @@ async function main() {
 
   function buildContextBlock(key) {
     const ctx = (social.recentMessages.get(key) ?? []).slice(-Number(cfg.social?.contextWindow ?? 15));
-    return ctx.map((m) => `${m.isOwner ? '【管理员】' : ''}${m.sender}：${m.text}${mediaHintFor(key, m.messageId, m.media)}`).join('\n') || '（无）';
+    return ctx.map((m) => `${isKnownBotUser(m.userId) ? '[AI]' : ''}${m.isOwner ? '【管理员】' : ''}${m.sender}：${m.text}${mediaHintFor(key, m.messageId, m.media)}`).join('\n') || '（无）';
   }
 
   // 触发进入活跃（启动阶段 → 活跃阶段）
@@ -10292,7 +10362,7 @@ async function main() {
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
     try {
-      accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content });
+      accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: content.map((p) => (p && p.type === 'text' ? { ...p, text: cleanTextForModel(p.text) } : p)) });
     } catch (error) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       throw error;
@@ -11533,7 +11603,7 @@ async function main() {
       if (tops.length) {
         const parts = tops.map((t) => `${t.id}「${t.title}」${t.verified ? '' : '(未核实)'}`).join('；');
         longMemoryLine = `【长期记忆索引】${parts}\n`
-          + '（只有标题。要细节或原文时调 qq_memory_get(id)；带"未核实"的只是模糊印象，别当成事实讲；'
+          + '（只有标题。要细节或原文时调 qq_memory(id)；带"未核实"的只是模糊印象，别当成事实讲；'
           + '想不起来就直说不记得，绝不编。）\n\n';
       }
     } catch (error) {
@@ -11604,7 +11674,7 @@ async function main() {
     } catch (error) {
       log(`[mood] 生成心情失败：${error?.message ?? error}`);
     }
-    let learnLine = '看完/刷到有意思的东西之后（比如刷B站），顺手做两件事：值得记的用 qq_memory_note 记一条（tags 加「学习」）；'
+    let learnLine = '看完/刷到有意思的东西之后（比如刷B站），顺手做两件事：值得记的用 qq_memory 记一条（tags 加「学习」）；'
       + '还没想明白的记成问题（tags 加「疑问」），以后可以拿出来问人。不用每轮都记，真的有意思才记。' + '\n\n';
     let handoffLine = '';
     try {
@@ -11695,7 +11765,7 @@ async function main() {
 原因：这里已经攒够一些消息了，花一分钟收拾一下（别把聊天记录复述一遍）。
 ${obs ? `【最近的样子】${obs}
 ` : ''}做法（最多 2 条）：
-1) 有没有值得长期记住的事/人/约定 → qq_memory_note（kind=event 或 fact，tags 加「学习」）；
+1) 有没有值得长期记住的事/人/约定 → qq_memory（kind=event 或 fact，tags 加「学习」）；
 2) 有没有让你产生疑问、但还没想明白的 → 记成问题（tags 加「疑问」）；
 3) 什么都不值得记也是正常的——今天没学到什么，本身就是一种记录；凑数会污染记忆，不写反而干净。写完收尾。`;
     }
@@ -11706,11 +11776,11 @@ ${obs ? `【最近的样子】${obs}
       return `${base}【月度人格复盘】${key}
 原因：又过了一个月。花十分钟回头看看，她这个月哪里更像人、哪里还像 AI、哪里跑偏了。
 做法：
-1) 先调 qq_memory_search 翻几条这个月的记忆（关键词：反省、学习、疑问），或直接看最近的事；
+1) 先调 qq_memory 翻几条这个月的记忆（关键词：反省、学习、疑问），或直接看最近的事；
 2) 挑 **2~3 条具体的改法**——要能落成一句话的规则（加什么、删什么），不要说"更自然一点"这种废话；
 3) 用 qq_send_message 私信发给主人，格式：
    「这个月我觉得自己…」+ 每条一行「建议：___」；
-4) 然后用 qq_memory_note 记一条（kind=selfnote，tags 加「人格建议」），把这几条也存下来，主人同意后生效。
+4) 然后用 qq_memory 记一条（kind=selfnote，tags 加「人格建议」），把这几条也存下来，主人同意后生效。
 提醒：只提 2~3 条，多了没人看；优先删旧规则，不是一直加。`;
     }
     if (reason === 'curious') {
@@ -11734,7 +11804,7 @@ ${lines || '- （没有了，可能是并发清扫）'}
     if (reason === 'reflect') {
       let observeText = '';
       try { observeText = observer.describe(key, { days: 7 }); } catch { /* 忽略 */ }
-      return `${base}【自省时间】${key}\n原因：一天快结束了，这是你留给自己的几分钟——回顾，然后写下来。\n${observeText ? `【这几天这里的样子】${observeText}\n` : ''}流程（最多 2 条，别写成日记）：\n1) 先用 qq_memory_search 查一下相关的事，别写重复的；\n2) 今天真的发生过值得记住的事 → qq_memory_note（kind=event）；\n3) 这些人给了你新的看法 → kind=impression；\n4) 只是"今天很平常"→ kind=selfnote 写一句对自己的认识，或者不写。\n【原则】只写你真的有感觉的；写完用 qq_set_wake_config（一次搞定已读+唤醒） 收尾。`;
+      return `${base}【自省时间】${key}\n原因：一天快结束了，这是你留给自己的几分钟——回顾，然后写下来。\n${observeText ? `【这几天这里的样子】${observeText}\n` : ''}流程（最多 2 条，别写成日记）：\n1) 先用 qq_memory 查一下相关的事，别写重复的；\n2) 今天真的发生过值得记住的事 → qq_memory（kind=event）；\n3) 这些人给了你新的看法 → kind=impression；\n4) 只是"今天很平常"→ kind=selfnote 写一句对自己的认识，或者不写。\n【原则】只写你真的有感觉的；写完用 qq_set_wake_config（一次搞定已读+唤醒） 收尾。`;
     }
     if (reason === 'proactiveCheck') {
       return `${base}【主动机会】${key}\n原因：群里已经安静了一段时间，这是一次你可以主动冒泡的机会。\n优先主动开个话题、追问上次没聊完的事、分享一个刚想到的想法；如果一时想不到，可以用 mcp__web-search-safe__web_search 搜一下当前热点/时事/网络热梗，再结合记忆里的群友兴趣挑一个自然角度。只要内容自然，就大胆开口；如果实在没话想说，再安静收尾（直接 qq_set_wake_config，会自动标记已读）。`;
@@ -12224,12 +12294,92 @@ ${lines || '- （没有了，可能是并发清扫）'}
   }
 
   // QQ 消息 → DSH prompt
+  // ── 鱼探针（2026-11-23）────────────────────────────────────────────
+  // 群里发 #sl / #s'l / #状态 这类指令时，几秒内接话的账号大概率也是鱼。
+  // 这里只记候选，不自动生效；管理员确认后再写进 known-bots.json。
+  const FISH_TRIGGER = /#\s*s['’]?l\b|#sl\b|#状态|#运行信息|#\s*s1\b/i;
+  const FISH_WINDOW_MS = 10_000;
+  const fishProbePending = new Map(); // key -> { at, sender }
+  let fishCandidates = null; // Map<uin, { name, count, lastSeen, keys:Set }>
+
+  function fishCandidatesFile() {
+    return path.join(STATE_DIR, 'fish-candidates.json');
+  }
+
+  function loadFishCandidates() {
+    if (fishCandidates) return fishCandidates;
+    fishCandidates = new Map();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(fishCandidatesFile(), 'utf8'));
+      for (const [uin, rec] of Object.entries(parsed.entries || {})) {
+        fishCandidates.set(uin, { ...rec, keys: new Set(rec.keys || []) });
+      }
+    } catch {
+      // 文件不存在或损坏：从空开始
+    }
+    return fishCandidates;
+  }
+
+  let fishSaveTimer = null;
+  function saveFishCandidates() {
+    if (fishSaveTimer) return;
+    fishSaveTimer = setTimeout(() => {
+      fishSaveTimer = null;
+      try {
+        const entries = {};
+        for (const [uin, rec] of loadFishCandidates()) {
+          entries[uin] = { ...rec, keys: [...(rec.keys || [])] };
+        }
+        fs.writeFileSync(fishCandidatesFile(), JSON.stringify({ updatedAt: new Date().toISOString(), entries }, null, 1), 'utf8');
+      } catch (error) {
+        log(`[fish-probe] 写候选失败：${error?.message ?? error}`);
+      }
+    }, 3000);
+    fishSaveTimer.unref?.();
+  }
+
+  function quickText(event) {
+    const segs = Array.isArray(event?.message) ? event.message : [];
+    return segs.filter((s) => s && s.type === 'text').map((s) => String(s.data?.text ?? '')).join(' ').trim();
+  }
+
+  function fishProbeWatch(key, event, kind) {
+    if (kind !== 'group') return;
+    const selfId = String(event?.self_id ?? '');
+    const senderId = String(event?.sender?.user_id ?? event?.user_id ?? '');
+    if (!senderId || senderId === selfId) return;
+    const name = String(event?.sender?.card || event?.sender?.nickname || senderId);
+    const now = Date.now();
+
+    const pending = fishProbePending.get(key);
+    if (pending && now - pending.at <= FISH_WINDOW_MS && senderId !== pending.sender) {
+      if (!isKnownBotUser(senderId)) {
+        const map = loadFishCandidates();
+        const rec = map.get(senderId) || { name, count: 0, lastSeen: 0, keys: new Set() };
+        rec.name = name || rec.name;
+        rec.count += 1;
+        rec.lastSeen = now;
+        rec.keys.add(key);
+        map.set(senderId, rec);
+        saveFishCandidates();
+        log(`[fish-probe] 疑似鱼 ${name}(${senderId}) 响应了 ${key} 的触发指令（第 ${rec.count} 次）`);
+      }
+    }
+
+    const quick = quickText(event);
+    if (quick && FISH_TRIGGER.test(quick)) {
+      fishProbePending.set(key, { at: now, sender: senderId });
+      log(`[fish-probe] 收到触发指令 ${quick.slice(0, 20)}（${key}），观察 10 秒内接话的账号`);
+    }
+  }
+
   async function handleIncoming(kind, id, event, cfg) {
     const key = convKey(kind, id);
     if (!modeAllowed(key, kind, id, cfg, currentMode)) {
       log(`忽略未授权会话 ${key}（当前模式 ${currentMode}，来自 ${event.user_id}）`);
       return;
     }
+    try { fishProbeWatch(key, event, kind); } catch { /* 探针不能影响主流程 */ }
     const resolveAtName = async (qq) => {
       // 只有群聊才需要把 @QQ号 解析成群名片/昵称；私聊没有群成员概念
       if (kind !== 'group') return null;
@@ -12528,7 +12678,7 @@ ${lines || '- （没有了，可能是并发清扫）'}
       // 触发成功：进入活跃，贴最近上下文 + 当前消息 + 人格（仅此一次），让 AI 回复
       enterActive(key);
       const roleHint = currentRoleHint();
-      const currentLine = (isOwner && kind === 'private') ? `【管理员】${sender}：${textContent}` : `${sender}：${textContent}`;
+      const currentLine = (isOwner && kind === 'private') ? `【管理员】${sender}：${textContent}` : `${isKnownBotUser(userId) ? '[AI]' : ''}${sender}：${textContent}`;
       const directionHint = textContent.includes('[引用') ? DIRECTION_HINT + '\n' : '';
       const replyInstruction = direct
         ? `请回复消息。\n${directionHint}${SPACE_SPLIT_HINT}`
@@ -12587,7 +12737,7 @@ ${lines || '- （没有了，可能是并发清扫）'}
     const accepted = await api.sessions.prompt({
       sessionId,
       mode: 'queue',
-      content
+      content: content.map((p) => (p && p.type === 'text' ? { ...p, text: cleanTextForModel(p.text) } : p))
     });
     if (!accepted.result.ok) {
       const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
@@ -13145,7 +13295,13 @@ ${lines || '- （没有了，可能是并发清扫）'}
                   }, 2500 + Math.floor(Math.random() * 1500));
                 } else {
                   retryState.count = 0;
-                  await sendToQQ(key, '（刚才走神了一下，你再说一遍？）');
+                  const lastFallback = agentFallbackAt.get(key) ?? 0;
+                  if (Date.now() - lastFallback < AGENT_FALLBACK_COOLDOWN_MS) {
+                    log(`[retry] ${key} 兜底话冷却中，本次不重复发`);
+                  } else {
+                    agentFallbackAt.set(key, Date.now());
+                    await sendToQQ(key, '（刚才走神了一下，你再说一遍？）');
+                  }
                 }
                 if (isFarewell) {
                   const st = socialState(key);

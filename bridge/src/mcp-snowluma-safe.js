@@ -318,6 +318,7 @@ const TOOL_CONFIG_FLAGS = {
   qq_report_feedback: 'feedback',
   qq_get_group_members: 'getGroupMembers',
   qq_remind: 'memory',
+  qq_memory: 'memory',
   qq_memory_note: 'memory',
   qq_memory_search: 'memory',
   qq_memory_get: 'memory',
@@ -826,97 +827,108 @@ server.tool(
 // ── 零花钱（虚拟账本，2026-11-03）────────────────────────────────────
 
 server.tool(
-  'qq_memory_note',
-  '记长期记忆（事件/事实/自我认知/印象），尽量一条只记一件事。',
+  'qq_memory',
+  '记忆工具（统一入口）。用 action 区分：note=记长期记忆；search=搜长期记忆摘要；get=按编号读原文；pin=钉住一条；append=记轻量记忆（会过期）；query=看当前会话的轻量记忆；remove=删一条轻量记忆；clear=清空轻量记忆。',
   {
     key: z.string().describe('group:群号 或 private:QQ号'),
     token: z.string().describe('唤醒提示里的【会话令牌】'),
-    text: z.string().describe('记忆正文，一句话说清：谁、什么时候、发生了什么'),
-    kind: z.enum(['event', 'fact', 'selfnote', 'impression']).optional().describe('记忆类型，默认 event'),
-    tags: z.array(z.string()).optional().describe('几个关键词，方便以后被检索到'),
-    priority: z.number().optional().describe('重要度 1-100，默认 55；很重要（约定、她特别在意的事）给 80 以上'),
-    meaning: z.string().optional().describe('这条记忆「意味着什么 / 什么场景用得上」（≤160 字）。写一句，以后检索时先看这句，不用翻全文'),
-    evidenceMessageId: z.string().optional().describe('如果是聊天里的事，填那条消息的 messageId，方便以后回查原文')
+    action: z.enum(['note', 'search', 'get', 'pin', 'append', 'query', 'remove', 'clear']).describe('要做什么'),
+    text: z.string().optional().describe('note：记忆正文，一句话说清谁、什么时候、发生了什么'),
+    kind: z.enum(['event', 'fact', 'selfnote', 'impression']).optional().describe('note：记忆类型，默认 event'),
+    tags: z.array(z.string()).optional().describe('note：几个关键词，方便以后检索'),
+    priority: z.number().optional().describe('note：重要度 1-100，默认 55'),
+    meaning: z.string().optional().describe('note：这条记忆意味着什么、什么场景用得上（≤160 字）'),
+    evidenceMessageId: z.string().optional().describe('note：相关消息的 messageId，方便回查'),
+    query: z.string().optional().describe('search：想找什么，几个关键词就行'),
+    limit: z.number().optional().describe('search：最多返回几条，默认 8'),
+    id: z.string().optional().describe('get / pin：记忆编号，例如 ev-00012'),
+    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression']).optional().describe('轻量记忆类别（append 必填；query/clear 可选）'),
+    content: z.string().optional().describe('append/remove：轻量记忆内容，或要删除的原文'),
+    extra: z.object({
+      target: z.string().optional().describe('memberImpression 的群友名字'),
+      participants: z.array(z.string()).optional().describe('activeTopic 的参与者'),
+      pendingQuestion: z.string().optional().describe('activeTopic 里还没问出口的问题'),
+      motivation: z.string().optional().describe('pendingThought 的动机'),
+      expiresAtMs: z.number().optional().describe('pendingThought 过期毫秒数，默认 2 小时')
+    }).optional().describe('append：附加信息'),
+    target: z.string().optional().describe('remove：memberImpression 时要删除的群友名字')
   },
-  async ({ key, token, text, kind, tags, priority, meaning, evidenceMessageId }) => {
+  async ({ key, token, action, text, kind, tags, priority, meaning, evidenceMessageId, query, limit, id, category, content, extra, target }) => {
     try {
-      const evidence = evidenceMessageId ? { type: 'chat', messageId: String(evidenceMessageId), at: new Date().toISOString() } : null;
-      const data = await agentApi('/api/memory/note', {
-        method: 'POST',
-        body: JSON.stringify({ key, text, kind: kind || 'event', tags: tags || [], priority, meaning: meaning || null, evidence }),
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      const headers = { 'x-agent-token': token };
+      const fail = (msg) => ({ content: [{ type: 'text', text: msg }], isError: true });
+      switch (action) {
+        case 'note': {
+          if (!text) return fail('note 需要 text');
+          const evidence = evidenceMessageId ? { type: 'chat', messageId: String(evidenceMessageId), at: new Date().toISOString() } : null;
+          const data = await agentApi('/api/memory/note', {
+            method: 'POST',
+            body: JSON.stringify({ key, text, kind: kind || 'event', tags: tags || [], priority, meaning: meaning || null, evidence }),
+            headers
+          });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'search': {
+          if (!query) return fail('search 需要 query');
+          const qs = new URLSearchParams({ key, q: query, limit: String(limit || 8) });
+          const data = await agentApi('/api/memory/search?' + qs.toString(), { headers });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'get': {
+          if (!id) return fail('get 需要 id');
+          const qs = new URLSearchParams({ id });
+          const data = await agentApi('/api/memory/get?' + qs.toString(), { headers });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'pin': {
+          if (!id) return fail('pin 需要 id');
+          const data = await agentApi('/api/memory/pin', { method: 'POST', body: JSON.stringify({ id }), headers });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'append': {
+          if (!category || !content) return fail('append 需要 category 和 content');
+          const data = await agentApi('/api/socialV2/memory-append', {
+            method: 'POST',
+            body: JSON.stringify({ key, category, content, extra: extra || {} }),
+            headers
+          });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'query': {
+          const q = new URLSearchParams({ key });
+          if (category) q.set('category', category);
+          const data = await agentApi('/api/socialV2/memory?' + q.toString(), { headers });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'remove': {
+          if (!category) return fail('remove 需要 category');
+          const data = await agentApi('/api/socialV2/memory-remove', {
+            method: 'POST',
+            body: JSON.stringify({ key, category, content: content || '', target: target || '' }),
+            headers
+          });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        case 'clear': {
+          const data = await agentApi('/api/socialV2/memory-clear', {
+            method: 'POST',
+            body: JSON.stringify({ key, category: category || '' }),
+            headers
+          });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        }
+        default:
+          return fail('未知 action：' + action);
+      }
     } catch (error) {
-      return { content: [{ type: 'text', text: `记录失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: '记忆操作失败：' + (error?.message ?? error) }], isError: true };
     }
   }
 );
 
-server.tool(
-  'qq_memory_search',
-  '在长期记忆里按关键词找。返回的是**摘要层**（title / summary / meaning），不是全文——先看 summary 和 meaning 判断有没有用，真需要细节再用 qq_memory_get 看原文。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    query: z.string().describe('想找什么，几个关键词就行'),
-    limit: z.number().optional().describe('最多返回几条，默认 8')
-  },
-  async ({ key, token, query, limit }) => {
-    try {
-      const qs = new URLSearchParams({ key, q: query, limit: String(limit || 8) });
-      const data = await agentApi(`/api/memory/search?${qs.toString()}`, {
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `检索失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
 
-server.tool(
-  'qq_memory_get',
-  '按编号取一条长期记忆的**原文**（连同证据）。只有摘要不够用时才调它——取过一次之后这条记忆会变"热"，以后更容易被想起来。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    id: z.string().describe('记忆编号，例如 ev-00012')
-  },
-  async ({ key, token, id }) => {
-    try {
-      const qs = new URLSearchParams({ id });
-      const data = await agentApi(`/api/memory/get?${qs.toString()}`, {
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `读取失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
 
-server.tool(
-  'qq_memory_pin',
-  '把一条记忆钉住：永远不会因为时间久了而淡忘。适合约定、纪念日、对方明确说过很重要的事。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    id: z.string().describe('记忆编号')
-  },
-  async ({ key, token, id }) => {
-    try {
-      const data = await agentApi('/api/memory/pin', {
-        method: 'POST',
-        body: JSON.stringify({ id }),
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `置顶失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
+
 
 server.tool(
   'qq_status',
@@ -1260,101 +1272,9 @@ server.tool(
   }
 );
 
-server.tool(
-  'qq_memory_append',
-  '记轻量记忆（话题/念头/印象），会过期。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression']).describe('记忆类别'),
-    content: z.string().describe('记忆内容，例如话题、想说的话、对某人的印象标签'),
-    extra: z.object({
-      target: z.string().optional().describe('memberImpression 时的群友名字/昵称'),
-      participants: z.array(z.string()).optional().describe('activeTopic 的参与者列表'),
-      pendingQuestion: z.string().optional().describe('activeTopic 里还没问出口的问题'),
-      motivation: z.string().optional().describe('pendingThought 的动机，如 curiosity/sociability'),
-      expiresAtMs: z.number().optional().describe('pendingThought 过期毫秒数，默认 2 小时')
-    }).optional().describe('附加信息')
-  },
-  async ({ key, token, category, content, extra }) => {
-    try {
-      const data = await agentApi('/api/socialV2/memory-append', {
-        method: 'POST',
-        body: JSON.stringify({ key, category, content, extra: extra || {} }),
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `记忆写入失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
 
-server.tool(
-  'qq_memory_query',
-  '查看当前会话的轻量记忆：进行中的话题、你想说但还没说的话、对群友的印象（只读）。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression']).optional().describe('可选：只看某一类记忆')
-  },
-  async ({ key, token, category }) => {
-    try {
-      const q = new URLSearchParams({ key });
-      if (category) q.set('category', category);
-      const data = await agentApi(`/api/socialV2/memory?${q.toString()}`, { headers: { 'x-agent-token': token } });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `记忆读取失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
 
-server.tool(
-  'qq_memory_remove',
-  '删除一条轻量记忆：activeTopic/pendingThought 用 content 匹配原文删除；memberImpression 用 target 参数指定群友名字删除。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression']).describe('记忆类别'),
-    content: z.string().optional().describe('要删除的话题/想法原文（memberImpression 不需要）'),
-    target: z.string().optional().describe('memberImpression 时要删除的群友名字')
-  },
-  async ({ key, token, category, content, target }) => {
-    try {
-      const data = await agentApi('/api/socialV2/memory-remove', {
-        method: 'POST',
-        body: JSON.stringify({ key, category, content: content || '', target: target || '' }),
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `记忆删除失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
 
-server.tool(
-  'qq_memory_clear',
-  '清空轻量记忆：不传 category 清空全部；传 activeTopic/pendingThought/memberImpression 只清空对应类别。',
-  {
-    key: z.string().describe('group:群号 或 private:QQ号'),
-    token: z.string().describe('唤醒提示里的【会话令牌】'),
-    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression']).optional().describe('要清空的类别，缺省清空全部')
-  },
-  async ({ key, token, category }) => {
-    try {
-      const data = await agentApi('/api/socialV2/memory-clear', {
-        method: 'POST',
-        body: JSON.stringify({ key, category: category || '' }),
-        headers: { 'x-agent-token': token }
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `记忆清空失败：${error?.message ?? error}` }], isError: true };
-    }
-  }
-);
 
 server.tool(
   'qq_slang_query',

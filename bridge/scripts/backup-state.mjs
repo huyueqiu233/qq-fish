@@ -20,7 +20,7 @@ const FILES = [
   'state/sessions.json',
   'state/image-gen.json',
 ];
-const DIRS = ['state/long-memory', 'state/review', 'roles'];
+const DIRS = ['state/long-memory', 'state/review', 'roles', 'datasets/style-pairs'];
 
 const log = (m) => console.log(`[backup] ${m}`);
 

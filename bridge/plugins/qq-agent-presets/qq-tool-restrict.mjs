@@ -212,6 +212,39 @@ export const RESTRICTED_TOOL_NAMES = Object.freeze([...KNOWN_DANGEROUS_GLOBAL_TO
 
 // 执行期白名单：不在这些范围内的工具一律拒绝。
 // 前缀覆盖 DSH MCP client 暴露的命名空间工具。
+// 视频工具（2026-11-20 重新放开，但只给 http(s)）：
+// 原实现接受本地路径，等于让群里任何人读你电脑上的任意视频/音频文件；
+// 这里在执行期限制：只允许 http(s) 链接，拒绝内网地址与本地文件参数。
+const VIDEO_TOOLS = new Set([
+  'video_probe',
+  'video_locate',
+  'video_storyboard',
+  'video_zoom',
+]);
+
+const PRIVATE_HOST_RE = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)/i;
+
+function blockedVideoReason(exec) {
+  const a = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const input = typeof a.input === 'string' ? a.input.trim() : '';
+  if (!/^https?:\/\//i.test(input)) {
+    return '视频工具在 QQ 会话只接受 http(s) 链接，本地路径已禁用';
+  }
+  let host = '';
+  try {
+    host = new URL(input).hostname;
+  } catch {
+    return '视频链接格式无效';
+  }
+  if (PRIVATE_HOST_RE.test(host)) {
+    return '视频链接指向内网地址，已拒绝';
+  }
+  if (a.transcriptFile || a.cookies) {
+    return 'QQ 会话不允许指定本地文件参数（transcriptFile / cookies）';
+  }
+  return undefined;
+}
+
 const SAFE_PREFIXES = [
   'mcp__snowluma__',
   'mcp__snowluma-host__',
@@ -233,15 +266,13 @@ const SAFE_EXACT = new Set([
   'bili_comments',
   'bili_whoami',
   'bili_status',
-  // 长期记忆（2026-11-01 P1）：只读写 QQ 侧的长期记忆库，不碰本机文件
+  // 记忆统一入口（2026-11-27：8 个记忆工具合并成 1 个，减 schema）
+  'qq_memory',
+  // 旧入口说明：只读写 QQ 侧的记忆库，不碰本机文件
   'qq_send_voice_text',
   'qq_recall_message',
   'qq_remind',
-  'qq_memory_note',
-  'qq_memory_search',
-  'qq_memory_get',
-  'qq_memory_pin',
-  // ⚠️ 2026-11-01 撤掉 video_probe / video_locate：
+  // ⚠️ 2026-11-01 撤掉 video_probe / video_locate；2026-11-20 以「只允许 http(s)」的方式重新放开：
   // 它们接受**本地路径**，等于给群里任何人一条"转写/探测你电脑上任意音频文件"的路
   // （B 站那个"谁给它发消息谁就能用你电脑"的视频就把这条讲透了：权限档挡得住动，挡不住看）。
   // 群里要看 B 站内容，bili_subtitle 够了。
@@ -343,6 +374,7 @@ export function apply(ctx) {
   ctx.tools.guard((exec) => {
     const name = exec?.name
     if (typeof name !== 'string' || name.length === 0) return '工具名无效，已拒绝'
+    if (VIDEO_TOOLS.has(name)) return blockedVideoReason(exec)
     if (SAFE_EXACT.has(name)) return
     if (SAFE_PREFIXES.some((prefix) => name.startsWith(prefix))) return
     return `工具 "${name}" 不在 QQ 桥接白名单内，已拒绝（仅允许 QQ MCP 工具与无害模型侧工具）`
