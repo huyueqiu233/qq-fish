@@ -222,7 +222,36 @@ const VIDEO_TOOLS = new Set([
   'video_zoom',
 ]);
 
-const PRIVATE_HOST_RE = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)/i;
+const PRIVATE_HOST_RE = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i;
+// 解析到内网的常见通配 DNS（DNS rebinding 的简化拦截；真正的 rebinding 要解析后校验）
+const PRIVATE_DNS_ALIAS_RE = /(^|\.)(localtest\.me|lvh\.me|xip\.io|nip\.io|sslip\.io|traefik\.me|localhost\.local)$/i;
+
+/** IPv6 字面量是否指向本机/内网（hostname 形如 [::ffff:7f00:1]） */
+function isPrivateIpv6(rawHost) {
+  const host = String(rawHost || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host.includes(':')) return false;
+  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') return true;
+  if (host.startsWith('fe80:') || host.startsWith('ff')) return true;            // link-local / multicast
+  if (/^(fc|fd)[0-9a-f]{2}:/.test(host)) return true;                            // ULA
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+  if (mapped) {
+    const v4 = mapped[1];
+    return /^(127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0$)/.test(v4)
+      || /^172\.(1[6-9]|2\d|3[01])\./.test(v4);
+  }
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    const a = (hi >> 8) & 0xff;
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 192 && ((hi >> 8) === 192 && (hi & 0xff) === 168)) return true;
+    if (a === 169 && ((hi & 0xff) === 254)) return true;
+    if (a === 172 && (hi & 0xff) >= 16 && (hi & 0xff) <= 31) return true;
+    void lo;
+  }
+  return false;
+}
 
 function blockedVideoReason(exec) {
   const a = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
@@ -236,7 +265,7 @@ function blockedVideoReason(exec) {
   } catch {
     return '视频链接格式无效';
   }
-  if (PRIVATE_HOST_RE.test(host)) {
+  if (PRIVATE_HOST_RE.test(host) || isPrivateIpv6(host) || PRIVATE_DNS_ALIAS_RE.test(host)) {
     return '视频链接指向内网地址，已拒绝';
   }
   if (a.transcriptFile || a.cookies) {
@@ -244,6 +273,14 @@ function blockedVideoReason(exec) {
   }
   return undefined;
 }
+
+const DENY_EXACT = new Set([
+  // 2026-11-28：这三个工具接受任意本地绝对路径，等于给群里一条把电脑文件带出去的路；
+  // 她的日常用不到（最近 30 天 0 次调用），直接关掉。
+  'qq_send_image',
+  'qq_send_file',
+  'qq_image_edit',
+]);
 
 const SAFE_PREFIXES = [
   'mcp__snowluma__',
@@ -266,6 +303,8 @@ const SAFE_EXACT = new Set([
   'bili_comments',
   'bili_whoami',
   'bili_status',
+  // 2026-11-28：放行刷 B 站（只读：子代理搜视频/读字幕，不发评论不发动态）
+  'bili_scan',
   // 记忆统一入口（2026-11-27：8 个记忆工具合并成 1 个，减 schema）
   'qq_memory',
   // 旧入口说明：只读写 QQ 侧的记忆库，不碰本机文件
@@ -374,6 +413,8 @@ export function apply(ctx) {
   ctx.tools.guard((exec) => {
     const name = exec?.name
     if (typeof name !== 'string' || name.length === 0) return '工具名无效，已拒绝'
+    const bareName = name.replace(/^mcp__[a-z0-9-]+__/i, '')
+    if (DENY_EXACT.has(bareName)) return '本地文件发送/编辑在 QQ 会话已关闭（防止把电脑上的任意文件带出去）'
     if (VIDEO_TOOLS.has(name)) return blockedVideoReason(exec)
     if (SAFE_EXACT.has(name)) return
     if (SAFE_PREFIXES.some((prefix) => name.startsWith(prefix))) return

@@ -1284,7 +1284,7 @@ setInterval(() => {
   } catch (error) {
     log(`[memory] 结算失败：${error?.message ?? error}`);
   }
-}, 6 * 3600 * 1000).unref?.();
+}, 24 * 3600 * 1000).unref?.();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const convKey = (kind, id) => `${kind}:${id}`;
@@ -1421,6 +1421,8 @@ function cleanTextForModel(input) {
       continue;
     }
     if (c < 0x20 && c !== 9 && c !== 10 && c !== 13) continue;
+    if (c === 0x7f || (c >= 0x80 && c <= 0x9f)) continue;      // DEL / C1
+    if (c === 0x2028 || c === 0x2029) continue;                 // 行/段分隔符
     out += input[i];
   }
   return out;
@@ -3336,10 +3338,17 @@ async function main() {
           try {
             if (currentMode !== 'reserved2') return;
             const now = Date.now();
-            const due = longMemory.due(now, { limit: 3 });
-            for (const rec of due) {
+            const dueAll = longMemory.due(now, { limit: 20 });
+            const due = [];
+            for (const rec of dueAll) {
               const last = reminderClaimed.get(rec.id) || 0;
               if (now - last < 10 * 60 * 1000) continue;  // 10 分钟内只提醒一次
+              due.push(rec);
+              if (due.length >= 3) break;
+            }
+            for (const rec of due) {
+              const last = reminderClaimed.get(rec.id) || 0;
+              if (now - last < 10 * 60 * 1000) continue;
               reminderClaimed.set(rec.id, now);
               const key = rec.convKey || (`private:${cfg.ownerQQ ?? ''}`);
               log(`[reminder] 到期：${rec.title} → ${key}`);
@@ -7327,6 +7336,25 @@ async function main() {
           }
           const baseTags = Array.isArray(body.tags) ? body.tags.map((t) => String(t)) : [];
           if (groupSelfnote && !baseTags.includes('群内自省')) baseTags.push('群内自省');
+          // 提醒：把“当前这条消息的发送者”记成提醒对象，到点才能直接 @ 他
+          if (baseTags.includes('提醒') && String(key).startsWith('group:')) {
+            try {
+              const stRemind = getSocialV2State(key);
+              const wake = stRemind?.lastWakeSender;
+              const wakeFresh = wake && wake.userId && Number.isFinite(Number(wake.at)) && Date.now() - Number(wake.at) < 20 * 60 * 1000;
+              if (wakeFresh) {
+                baseTags.push('目标QQ:' + String(wake.userId));
+                baseTags.push('目标:' + String(wake.name || wake.userId).slice(0, 20));
+              } else {
+                const recent = Array.isArray(stRemind?.recentMessages) ? stRemind.recentMessages : [];
+                const lastHuman = [...recent].reverse().find((m) => m && !m.isSelf && m.userId);
+                if (lastHuman) {
+                  baseTags.push('目标QQ:' + String(lastHuman.userId));
+                  baseTags.push('目标:' + String(lastHuman.sender || lastHuman.userId).slice(0, 20));
+                }
+              }
+            } catch { /* 忽略 */ }
+          }
           const res = longMemory.note({
             kind,
             text,
@@ -7383,7 +7411,7 @@ async function main() {
           const body = await readBody();
           const key = String(body.key ?? '').trim();
           if (req.headers['x-agent-token'] && key && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
-          const res = longMemory.markFired(body.id);
+          const res = longMemory.markFired(body.id, key);
           sendJson(res.ok ? { ok: true, id: res.record.id } : { ok: false, error: res.error }, res.ok ? 200 : 404);
           return;
         }
@@ -8831,11 +8859,11 @@ async function main() {
         const vid = await fetchVideoMedia(media);
         if (vid?.ok) {
           if (totalBytes + vid.buffer.length > MAX_MEDIA_BYTES) {
-            out.push({ index, kind: 'video', text: '（图片总大小超限，已跳过）' });
+            parts.push({ index, kind: 'video', text: '（媒体总大小超限，已跳过）' });
             continue;
           }
           totalBytes += vid.buffer.length;
-          out.push({
+          parts.push({
             index,
             kind: 'video',
             mimeType: vid.mimeType,
@@ -8843,7 +8871,7 @@ async function main() {
             text: `（${vid.note}）`
           });
         } else {
-          out.push({ index, kind: 'video', text: `（视频获取失败：${vid?.error || '未知原因'}）` });
+          parts.push({ index, kind: 'video', text: `（视频获取失败：${vid?.error || '未知原因'}）` });
         }
       } else {
         const img = await fetchOneBotImage(media);
@@ -10155,7 +10183,7 @@ async function main() {
     return false;
   }
 
-  function appendRecentMessage(key, sender, textContent, plainText, quoteTargetIsSelf = false, isOwner = false, media = [], messageRef = '') {
+  function appendRecentMessage(key, sender, textContent, plainText, quoteTargetIsSelf = false, isOwner = false, media = [], messageRef = '', userId = null) {
     if (!social.recentMessages.has(key)) social.recentMessages.set(key, []);
     const arr = social.recentMessages.get(key);
     arr.push({
@@ -10166,6 +10194,7 @@ async function main() {
       isOwner: !!isOwner,
       media: Array.isArray(media) ? media : [],
       messageId: messageRef ? String(messageRef) : '',
+      userId: userId ? String(userId) : '',
       hasMedia: Array.isArray(media) && media.length > 0,
       time: Date.now()
     });
@@ -11603,7 +11632,7 @@ async function main() {
       if (tops.length) {
         const parts = tops.map((t) => `${t.id}「${t.title}」${t.verified ? '' : '(未核实)'}`).join('；');
         longMemoryLine = `【长期记忆索引】${parts}\n`
-          + '（只有标题。要细节或原文时调 qq_memory(id)；带"未核实"的只是模糊印象，别当成事实讲；'
+          + '（只有标题。要细节或原文时调 qq_memory(action="get", id="ev-xxxxx")；带"未核实"的只是模糊印象，别当成事实讲；'
           + '想不起来就直说不记得，绝不编。）\n\n';
       }
     } catch (error) {
@@ -11794,12 +11823,24 @@ ${lines || '- （暂时没有）'}
     }
     if (reason === 'reminder') {
       let list = [];
-      try { list = longMemory.due(Date.now(), { limit: 3 }); } catch { /* 忽略 */ }
-      const lines = list.map((r) => `- ${r.title}（id=${r.id}）`).join('\n');
+      try {
+        list = longMemory.due(Date.now(), { limit: 10 })
+          .filter((r) => !r.convKey || String(r.convKey) === String(key))
+          .slice(0, 3);
+      } catch { /* 忽略 */ }
+      const lines = list.map((r) => {
+        const tags = Array.isArray(r.tags) ? r.tags : [];
+        const uidTag = tags.find((t) => String(t).startsWith('目标QQ:'));
+        const nameTag = tags.find((t) => String(t).startsWith('目标:'));
+        const uid = uidTag ? String(uidTag).slice('目标QQ:'.length) : '';
+        const name = nameTag ? String(nameTag).slice('目标:'.length) : '';
+        const who = uid ? `（要提醒的人：${name || '群友'}，atUserId=${uid}）` : '';
+        return `- ${r.title}（id=${r.id}）${who}`;
+      }).join('\n');
       return `${base}【到点提醒】${key}
 原因：你之前答应提醒这些事，现在到点了：
 ${lines || '- （没有了，可能是并发清扫）'}
-做法：用 qq_send_message 私信或群里说一句（像人提醒，别像闹钟）；提醒完对每条调 qq_done(kind="reminder") 标记已提醒；然后收尾。`;
+做法：用 qq_send_message 说一句（像人提醒，别像闹钟）。如果那条后面写了 atUserId，**群里发送时带上它，直接 @ 本人**；私聊就不用 @。提醒完对每条调 qq_done(kind="reminder") 标记已提醒；然后收尾。`;
     }
     if (reason === 'reflect') {
       let observeText = '';
@@ -12625,7 +12666,7 @@ ${lines || '- （没有了，可能是并发清扫）'}
     // 仿真群友模式：reserved 走状态机（观望/活跃/试探/退场）
     if (isSocialEnabled()) {
       const sender = kind === 'group' ? (event.sender?.card || event.sender?.nickname || String(event.user_id)) : '私聊';
-      appendRecentMessage(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, mediaList, messageRef); // AI 始终感知
+      appendRecentMessage(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, mediaList, messageRef, userId); // AI 始终感知
       const st = socialState(key);
 
       // 退场中：收尾发言发出前不再接话，新消息进入摘要
@@ -12649,6 +12690,11 @@ ${lines || '- （没有了，可能是并发清扫）'}
         st.probeDeadline = 0;
         // 私聊：发给你就是叫你，直接即时投递，不等轮询、不参与沉默
         if (kind === 'private') {
+          try {
+            const v2st = getSocialV2State(key);
+            v2st.lastWakeSender = { userId: String(userId ?? ''), name: String(sender ?? ''), at: Date.now() };
+            saveSocialV2State();
+          } catch { /* 忽略 */ }
           const promptText = `${roleHint ? roleHint + '\n\n' : ''}${isOwner ? '【管理员】' : ''}${textContent}${mediaHintFor(key, messageRef, mediaList)}`;
           scheduleSocialReply(
             key, promptText,
@@ -12677,8 +12723,17 @@ ${lines || '- （没有了，可能是并发清扫）'}
 
       // 触发成功：进入活跃，贴最近上下文 + 当前消息 + 人格（仅此一次），让 AI 回复
       enterActive(key);
+      // 记下这次唤醒的发起人：之后她设提醒时，目标优先取这个人，
+      // 避免“设提醒前群里又有人说了句话”把目标记错（2026-11-27）
+      try {
+        const v2st = getSocialV2State(key);
+        v2st.lastWakeSender = { userId: String(userId ?? ''), name: String(sender ?? ''), at: Date.now() };
+        saveSocialV2State();
+      } catch { /* 忽略 */ }
       const roleHint = currentRoleHint();
-      const currentLine = (isOwner && kind === 'private') ? `【管理员】${sender}：${textContent}` : `${isKnownBotUser(userId) ? '[AI]' : ''}${sender}：${textContent}`;
+      const currentLine = (isOwner && kind === 'private')
+        ? `【管理员】${sender}：${textContent}`
+        : `${isKnownBotUser(userId) ? '[AI]' : ''}${sender}（QQ ${userId}）：${textContent}`;
       const directionHint = textContent.includes('[引用') ? DIRECTION_HINT + '\n' : '';
       const replyInstruction = direct
         ? `请回复消息。\n${directionHint}${SPACE_SPLIT_HINT}`

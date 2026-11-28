@@ -21,6 +21,16 @@ import * as tokenLedger from '../src/token-ledger.js';
 import * as voiceLib from '../src/send-voice-lib.js';
 import * as presetPrompt from '../src/preset-prompt.js';
 import * as stateAcl from '../src/state-acl.mjs';
+import * as longMemory from '../src/long-memory.js';
+import * as roleCard from '../src/role-card.js';
+import * as energy from '../src/energy.js';
+import * as affinity from '../src/affinity.js';
+import * as profile from '../src/profile.js';
+import * as rest from '../src/rest.js';
+import * as mood from '../src/mood.js';
+import * as observe from '../src/observe.js';
+import * as tts from '../src/tts.js';
+import * as wallet from '../src/wallet.js';
 import { unwrap, createTurnCollector } from '../src/dsh-client.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -186,7 +196,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     NodeApiClient: class { constructor() { return api; } },
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
-    ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
+    ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker, ...longMemory, ...wallet, ...tts, ...observe, ...mood, ...rest, ...profile, ...affinity, ...energy, ...roleCard,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。
     normalizeImageForModel: mediaNormalize.normalizeImageForModel,

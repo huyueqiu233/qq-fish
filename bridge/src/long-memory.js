@@ -79,20 +79,40 @@ export function createLongMemory({ root, log = () => {} }) {
         if (Number.isFinite(n)) seq = Math.max(seq, n);
       }
     }
-    // 迁移（2026-11-17）：旧版写印象时 files[impression] 是 undefined，记录只落进了
-    // index.json，重启后按 jsonl 重建索引会让这些印象消失。这里把它们补写回 jsonl。
+    // index.json 快照优先（2026-11-28）：
+    // jsonl 只记录"创建时的样子"，fired / pinned / superseded / hits / priority 这些
+    // 运行期改动只写进 index.json。之前只把 index.json 当"补漏"，导致重启后：
+    //   · 已经提醒过的 reminder 又变成未提醒 → 反复触发（用户实测踩到）
+    //   · 钉住的记忆掉钉、作废的旧记忆复活
+    // 现在以 index.json 为准覆盖 jsonl 记录；jsonl 只作为 index.json 丢失时的兜底。
     try {
       if (fs.existsSync(indexFile)) {
         const dump = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
         for (const rec of dump.records || []) {
-          if (!rec?.id || index.has(rec.id)) continue;
-          if (!files[rec.kind] || rec.kind === 'archive') continue;
+          if (!rec?.id || !files[rec.kind] || rec.kind === 'archive') continue;
           index.set(rec.id, rec);
-          appendRecord(rec.kind, rec);
+        }
+        if (Number.isFinite(Number(dump.seq))) seq = Math.max(seq, Number(dump.seq));
+        // 自愈（2026-11-28）：旧 bug 让新记录把自己标成 superseded，
+        // 这些记录等于永久隐身。清掉自顶标记，把数据救回来。
+        let healed = 0;
+        for (const rec of index.values()) {
+          if (rec.superseded && rec.supersededBy && rec.supersededBy === rec.id) {
+            delete rec.superseded;
+            delete rec.supersededBy;
+            delete rec.supersededAt;
+            delete rec.supersededReason;
+            healed += 1;
+          }
+        }
+        if (healed > 0) {
+          log(`[memory] 自愈 ${healed} 条"自己顶掉自己"的记录`);
+          persistIndex();
         }
       }
-    } catch {
-      // 索引文件坏了不影响正常载入
+    } catch (error) {
+      log(`[memory] 索引读取失败，退回 jsonl：${error?.message ?? error}`);
+      // 索引文件坏了就用 jsonl 兜底
     }
     log(`[memory] 载入 ${index.size} 条长期记忆`);
     // 老记录迁移（2026-11-04）：按 convKey 推断来源，避免全被当成低可信
@@ -109,7 +129,12 @@ export function createLongMemory({ root, log = () => {} }) {
   function persistIndex() {
     try {
       const dump = { savedAt: nowIso(), seq, records: [...index.values()] };
-      fs.writeFileSync(indexFile, JSON.stringify(dump, null, 0), 'utf8');
+      const tmp = indexFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(dump, null, 0), 'utf8');
+      try {
+        if (fs.existsSync(indexFile)) fs.copyFileSync(indexFile, indexFile + '.bak');
+      } catch { /* 备份失败不阻塞 */ }
+      fs.renameSync(tmp, indexFile);
     } catch (error) {
       log(`[memory] 写索引失败：${error?.message ?? error}`);
     }
@@ -140,7 +165,7 @@ export function createLongMemory({ root, log = () => {} }) {
    *  - 有共同标签、相似度很高 → 认为是重复陈述
    * 抛不准的宁可不动（宁可不替换，也别把对的记忆弄没）。
    */
-  function findConflicts(kind, text, tags) {
+  function findConflicts(kind, text, tags, selfId = null) {
     if (kind !== 'fact' && kind !== 'impression') return [];
     const tNew = new Set(tokenize(text));
     if (tNew.size < 3) return [];
@@ -149,6 +174,7 @@ export function createLongMemory({ root, log = () => {} }) {
     const out = [];
     for (const rec of index.values()) {
       if (rec.superseded || rec.kind !== kind || rec.pinned) continue;
+      if (selfId && rec.id === selfId) continue;
       const tOld = new Set(tokenize(rec.text));
       if (tOld.size < 3) continue;
       let shared = 0;
@@ -177,7 +203,7 @@ export function createLongMemory({ root, log = () => {} }) {
       text: clean.slice(0, 2000),
       summary: String(summary || clean).slice(0, 80),
       meaning: String(meaning || '').slice(0, 160),
-      tags: (Array.isArray(tags) ? tags : []).map((t) => String(t).slice(0, 20)).slice(0, 8),
+      tags: [...new Set((Array.isArray(tags) ? tags : []).map((t) => String(t).slice(0, 20)))].slice(0, 12),
       evidence: evidence && typeof evidence === 'object' ? evidence : null,
       priority: clamp(Number(priority) || 55, 1, 100),
       hits: 0,
@@ -191,11 +217,13 @@ export function createLongMemory({ root, log = () => {} }) {
       source: SOURCE_TRUST[source] ? source : 'group',
       trust: clamp(Number(trust) || SOURCE_TRUST[source] || 55, 0, 100),
     };
-    index.set(id, rec);
 
     // 写入即判冲突：新事实成立时让旧说法失效（2026-11-08）
+    // ⚠️ 2026-11-28：必须先判冲突、再 index.set。之前先 set 导致 findConflicts 扫到
+    // 新记录自己（同文本 Jaccard=1、tags 有交集），把自己标成 superseded，
+    // 之后所有带 tags 的 fact/impression 全部"写入即隐身"（生产 43 条）。
     const superseded = [];
-    for (const old of findConflicts(k, clean, rec.tags)) {
+    for (const old of findConflicts(k, clean, rec.tags, id)) {
       old.superseded = true;
       old.supersededBy = id;
       old.supersededAt = nowIso();
@@ -204,6 +232,7 @@ export function createLongMemory({ root, log = () => {} }) {
       superseded.push({ id: old.id, title: old.title });
     }
 
+    index.set(id, rec);
     appendRecord(k, rec);
     persistIndex();
     return superseded.length ? { ok: true, record: rec, superseded } : { ok: true, record: rec };
@@ -302,6 +331,8 @@ export function createLongMemory({ root, log = () => {} }) {
   /** 把 b 合并进 a：权重相加、被合并者进归档（可追溯、可撤回） */
   function mergeInto(a, b, reason = 'dream') {
     if (!a || !b || a.id === b.id) return { ok: false };
+    if (b.pinned || a.pinned) return { ok: false, reason: 'pinned' };
+    if (!b.fired && Number(b.dueAt) > Date.now()) return { ok: false, reason: 'pending-reminder' };
     a.hits = (Number(a.hits) || 0) + (Number(b.hits) || 0);
     a.priority = clamp((Number(a.priority) || 55) + Math.round((Number(b.priority) || 55) * 0.25), 1, 100);
     a.mergedFrom = Array.isArray(a.mergedFrom) ? a.mergedFrom.concat([b.id]) : [b.id];
@@ -358,9 +389,12 @@ export function createLongMemory({ root, log = () => {} }) {
     return { ok: true, restored: rec.id, from: into ? into.id : null };
   }
 
-  function markFired(id) {
+  function markFired(id, convKey = '') {
     const rec = index.get(String(id || '').trim());
     if (!rec) return { ok: false, error: '没有这条记忆' };
+    if (convKey && rec.convKey && String(rec.convKey) !== String(convKey)) {
+      return { ok: false, error: '这条记忆不属于当前会话' };
+    }
     rec.fired = true;
     rec.firedAt = nowIso();
     persistIndex();
@@ -398,6 +432,8 @@ export function createLongMemory({ root, log = () => {} }) {
     let demoted = 0;
     for (const rec of index.values()) {
       if (rec.pinned || rec.superseded) continue;
+      // 还没响的提醒不衰减：否则长期提醒会在到点前被"淡忘"掉（2026-11-28）
+      if (!rec.fired && Number(rec.dueAt) > Date.now()) continue;
       const ageDays = (Date.now() - Date.parse(rec.lastSeen || rec.createdAt)) / 86400000;
       if (ageDays < 1) continue;
       const before = layerOf(rec.priority);
@@ -409,12 +445,14 @@ export function createLongMemory({ root, log = () => {} }) {
       if (after === 4 && ageDays > archiveDays) {
         rec.superseded = true;
         rec.supersededAt = nowIso();
+        rec.supersededReason = 'decay';
         dropped += 1;
         continue;
       }
       if (rec.priority < floor) {
         rec.superseded = true;
         rec.supersededAt = nowIso();
+        rec.supersededReason = 'decay';
         dropped += 1;
       }
     }
@@ -439,6 +477,9 @@ export function createLongMemory({ root, log = () => {} }) {
       for (let j = i + 1; j < live.length; j += 1) {
         const b = live[j];
         if (b.kind !== a.kind || mergedInto.has(b.id)) continue;
+        // 钉住的、以及还没到点的提醒不参与合并（2026-11-28）
+        if (a.pinned || b.pinned) continue;
+        if ((!a.fired && Number(a.dueAt) > Date.now()) || (!b.fired && Number(b.dueAt) > Date.now())) continue;
         const tb = new Set(tokenize(`${b.title} ${b.text}`));
         if (!ta.size || !tb.size) continue;
         let inter = 0;
@@ -450,7 +491,7 @@ export function createLongMemory({ root, log = () => {} }) {
         keep.text = `${keep.text}｜${drop.text}`.slice(0, 2000);
         keep.hits += drop.hits || 0;
         keep.priority = Math.min(100, Math.max(keep.priority, drop.priority) + 3);
-        keep.tags = [...new Set([...(keep.tags || []), ...(drop.tags || [])])].slice(0, 8);
+        keep.tags = [...new Set([...(keep.tags || []), ...(drop.tags || [])])].slice(0, 12);
         drop.superseded = true;
         drop.supersededAt = nowIso();
         drop.mergedInto = keep.id;

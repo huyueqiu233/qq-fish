@@ -544,7 +544,7 @@ server.tool(
       }
       const data = await agentApi('/api/memory/note', {
         method: 'POST',
-        body: JSON.stringify({ key, text, kind: 'event', tags: (tags || []).concat(['提醒']), priority: 70, dueAt: ts }),
+        body: JSON.stringify({ key, text, kind: 'event', tags: [...new Set([...(tags || []), '提醒'])], priority: 70, dueAt: ts }),
         headers: { 'x-agent-token': token }
       });
       return { content: [{ type: 'text', text: serializeModelData({ ...data, dueAtLocal: new Date(ts).toLocaleString('zh-CN', { hour12: false }) }) }] };
