@@ -1,0 +1,5 @@
+node_modules/
+*.log
+
+# 不再把安装包提交进 git（避免历史翻倍）
+dist/*.zip
