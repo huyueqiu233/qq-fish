@@ -113,8 +113,8 @@ for (const f of files) {
 
 // 6) 包内脱敏（1.14 测试版）
 {
-  const pkg = 'D:/QQ鱼省钱经验/QQ一键包-1.14测试版';
-  if (!fs.existsSync(pkg)) ok('打包：1.14 测试版不存在（跳过）');
+  const pkg = 'D:/QQ鱼省钱经验/QQ一键包-1.14.1测试版';
+  if (!fs.existsSync(pkg)) ok('打包：1.14.1 测试版不存在（跳过）');
   else {
     const hits = [];
     const walk = (dir) => {
@@ -131,8 +131,8 @@ for (const f of files) {
       }
     };
     walk(pkg);
-    if (hits.length === 0) ok('打包：1.14 测试版无个人 QQ/群号');
-    else bad('打包：1.14 测试版残留个人号码', hits.slice(0, 5).join(', '));
+    if (hits.length === 0) ok('打包：1.14.1 测试版无个人 QQ/群号');
+    else bad('打包：1.14.1 测试版残留个人号码', hits.slice(0, 5).join(', '));
   }
 }
 
