@@ -92,7 +92,8 @@ export async function webPost({ url, body, contentType = 'json', headers = {}, a
       throw new Error(`目标地址校验失败：${error?.message ?? error}`);
     }
 
-    if (!checkRate(key || 'global')) throw new Error(`POST 频率超限（每分钟 ${RATE_LIMIT} 次）`);
+    // 固定桶：限流 key 由模型传入，按它分桶等于让模型自己换桶绕过。
+    if (!checkRate('web-post')) throw new Error(`POST 频率超限（每分钟 ${RATE_LIMIT} 次）`);
 
     const outHeaders = {};
     for (const [k, v] of Object.entries(headers || {})) {
@@ -124,6 +125,7 @@ export async function webPost({ url, body, contentType = 'json', headers = {}, a
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       const loc = res.headers.get('location');
       if (!loc) throw new Error(`HTTP ${res.status} 但没有 Location`);
+      try { await res.arrayBuffer(); } catch { /* 释放连接 */ }
       current = new URL(loc, current).toString();
       continue;
     }

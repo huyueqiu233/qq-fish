@@ -26,6 +26,7 @@ import { safeFetchBuffer, looksLikeImageBuffer } from './safe-fetch.js';
 import { normalizeImageForModel, normalizeVideoForModel } from './media-normalize.js';
 import { createLongMemory } from './long-memory.js';
 import { createRelations } from './relations.js';
+import { chooseCandidate, clampCandidates } from './reply-choice.js';
 import { createWallet } from './wallet.js';
 import { createTts } from './tts.js';
 import { createObserver } from './observe.js';
@@ -3374,7 +3375,7 @@ async function main() {
 
           setTimeout(tickBiliDaily, 5000).unref?.();
         }
-        // 精力：启动时补满（计数窗口不动，分钟/小时限额仍跨重启保留）——2026-11-01 群 530148220 规则
+        // 精力：启动时补满（计数窗口不动，分钟/小时限额仍跨重启保留）——2026-11-01 群 某群 规则
         try {
           let resetCount = 0;
           for (const [ckey, cst] of socialV2.conversations.entries()) {
@@ -5610,7 +5611,7 @@ async function main() {
               } catch {}
             }
           }
-          const messages = Array.isArray(rawMessages)
+          let messages = Array.isArray(rawMessages)
             ? rawMessages.map((m) => String(m ?? '').trim()).filter(Boolean)
             : (typeof rawMessages === 'string' ? [String(rawMessages).trim()].filter(Boolean) : []);
           const replyToMessageId = body.replyToMessageId;
@@ -5735,9 +5736,14 @@ async function main() {
             }
           }
           const isRawString = typeof rawMessages === 'string';
-          const messages = Array.isArray(rawMessages)
+          let messages = Array.isArray(rawMessages)
             ? rawMessages.map((m) => String(m ?? '').trim()).filter(Boolean)
             : (isRawString ? [String(rawMessages).trim()].filter(Boolean) : []);
+          // messages 和 candidates 只能二选一：同时给说明模型没想清楚，直接拒绝比静默丢掉更安全。
+          if (messages.length && Array.isArray(body.candidates) && body.candidates.length) {
+            sendJson({ ok: false, error: 'messages 和 candidates 只能二选一' }, 400);
+            return;
+          }
           const replyToMessageId = body.replyToMessageId;
           const atUserId = body.atUserId ?? null;
           // 二代不再按空格自动分条：字符串就是一条消息，数组模式原样使用调用方间隔。
@@ -5747,8 +5753,8 @@ async function main() {
           const gapMode = (body.gapMode === 'fixed' || body.gapMode === 'byLength') ? body.gapMode : 'auto';
           const gapMs = Number(body.gapMs);
           const gaps = Array.isArray(body.gaps) ? body.gaps.map(Number) : [];
-          if (!key || !messages.length) {
-            sendJson({ ok: false, error: 'key 和 messages 不能为空' }, 400);
+          if (!key || (!messages.length && !clampCandidates(body.candidates).length)) {
+            sendJson({ ok: false, error: 'key 和 messages/candidates 不能为空' }, 400);
             return;
           }
           const sendCfgBurst = cfg.socialV2?.send ?? {};
@@ -5784,6 +5790,18 @@ async function main() {
           const sendCfg = cfg.socialV2?.send ?? {};
           const maxMsgs = Math.max(1, Number(sendCfg.burstMaxMessages) || 8);
           const maxChars = Math.max(1, Number(sendCfg.maxMessageChars) || 500);
+          // 多候选（2026-12-08）：一次回合给 2~4 个说法，桥接挑最不像复读的那个再发。
+          let chosenInfo = null;
+          const candidates = clampCandidates(body.candidates);
+          if (candidates.length) {
+            const stChoice = getSocialV2State(key);
+            const recentSelf = (stChoice.recentMessages || []).filter((m) => m && m.isSelf).slice(-40).map((m) => m.text);
+            const picked = chooseCandidate(candidates, recentSelf);
+            if (!picked.ok) { sendJson({ ok: false, error: picked.error }, 400); return; }
+            messages = [picked.text];
+            chosenInfo = { text: picked.text, index: picked.index, reason: picked.reason, candidates: candidates.length };
+          }
+
           if (messages.length > maxMsgs) {
             sendJson({ ok: false, error: `最多发送 ${maxMsgs} 条` }, 400);
             return;
@@ -5843,7 +5861,7 @@ async function main() {
             const burstHint = messages.length >= 3 ? '你已经连发了多条，确认是必要的吗？真人很少一口气补完。' : undefined;
             const spaceWarn = findCjkSpaceWarning(messages);
             const splitWarn = findSplitBoundaryWarning(messages);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, delays, quoted: quotedInfo, ...(burstHint ? { hint: burstHint } : {}), ...(spaceWarn ? { warn: spaceWarn } : {}), ...(splitWarn ? { splitWarn } : {}) });
+            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, delays, quoted: quotedInfo, ...(chosenInfo ? { chosen: chosenInfo } : {}), ...(burstHint ? { hint: burstHint } : {}), ...(spaceWarn ? { warn: spaceWarn } : {}), ...(splitWarn ? { splitWarn } : {}) });
           } catch (error) {
             if (error?.sent?.length) {
               recordSentMessagesV2(key, error.sent);
@@ -7429,15 +7447,27 @@ async function main() {
           if (!/^\d{5,12}$/.test(target)) {
             const wanted = target;
             let found = '';
+            const matchNames = (names) => (names || []).some((name) => String(name) === wanted);
             try {
               for (const rec of relations._cache.values()) {
-                if ((rec.names || []).some((n) => String(n).includes(wanted))) { found = rec.uid; break; }
+                if (matchNames(rec.names)) { found = rec.uid; break; }
+              }
+              if (!found) {
+                // 进程刚启动时缓存是空的：扫一遍磁盘，但只认精确昵称，避免短名字命中错人。
+                const dir = path.join(STATE_DIR, 'relations');
+                for (const f of fs.readdirSync(dir)) {
+                  if (!/^\d+\.json$/.test(f)) continue;
+                  try {
+                    const rec = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+                    if (matchNames(rec.names)) { found = String(rec.uid || f.replace(/\.json$/, '')); break; }
+                  } catch {}
+                }
               }
             } catch {}
             target = found;
           }
           if (!target) { sendJson({ ok: false, error: '找不到这个人：请传 QQ 号或已知昵称' }, 400); return; }
-          const res = relations.update(target, { kind: String(body.kind ?? 'tone'), text: String(body.text ?? ''), close: !!body.close });
+          const res = relations.update(target, { kind: String(body.kind ?? 'tone'), text: String(body.text ?? ''), close: !!body.close, key });
           sendJson(res, res.ok ? 200 : 400);
           return;
         }
@@ -10497,7 +10527,15 @@ async function main() {
 
   async function processPromptQueue(key) {
     const entry = promptQueues.get(key);
-    if (!entry || entry.running) return;
+    if (!entry) return;
+    // 回合结束事件丢失（DSH 重启/卡死）时 running 可能永远为 true：
+    // 超过租约就强制回收，否则新唤醒只会排队、永远不发。
+    if (entry.running && Date.now() - Number(entry.runningSince || 0) > TURN_BUSY_LEASE_MS) {
+      log(`[reserved2] 队列卡住超过租约（${key}），强制回收`);
+      entry.running = false;
+      entry.runningSince = 0;
+    }
+    if (entry.running) return;
     const item = entry.queue.shift();
     if (!item) {
       if (entry.queue.length === 0) promptQueues.delete(key);
@@ -12822,7 +12860,7 @@ ${lines || '- （没有了，可能是并发清扫）'}
       try {
         const uidNow = String(event.user_id ?? event.sender?.user_id ?? '');
         if (uidNow && !isOwner && !isKnownBotUser(uidNow)) {
-          const desc = relations.describe(uidNow);
+          const desc = relations.describe(uidNow, { key });
           if (desc) relationHint = `\n【关于${sender}】\n${desc}`;
         }
       } catch { /* 忽略 */ }

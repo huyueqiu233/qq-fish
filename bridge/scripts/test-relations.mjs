@@ -58,6 +58,17 @@ test('不存在的 uid 不崩', () => {
   ok(r.describe('123') === '', 'unknown uid should be empty');
 });
 
+test('备注按会话隔离', () => {
+  const u2 = '987654321';
+  r.touch(u2, { name: '某人', key: 'group:1' });
+  r.update(u2, { kind: 'tone', text: '群1印象', key: 'group:1' });
+  r.update(u2, { kind: 'tone', text: '私聊印象', key: 'private:2' });
+  ok(r.describe(u2, { key: 'group:1' }).includes('群1印象'), 'group note missing');
+  ok(!r.describe(u2, { key: 'group:1' }).includes('私聊印象'), 'private note leaked to group');
+  ok(!r.describe(u2, { key: 'group:2' }).includes('群1印象'), 'note leaked across groups');
+  ok(r.describe(u2, { key: 'private:2' }).includes('私聊印象'), 'private note missing');
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 fs.rmSync(root, { recursive: true, force: true });
 process.exit(fail ? 1 : 0);

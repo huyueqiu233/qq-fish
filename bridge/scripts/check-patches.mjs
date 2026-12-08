@@ -84,10 +84,10 @@ try {
     if (needle === '【你对他了解】') { console.log(`  ⚠️  ${name} 没出现（画像可能是空的）`); continue; }
     bad(`私聊提示词缺 ${name}`);
   }
-  const ownerPrompt = await wakePrompt('group:975523969');
+  const ownerPrompt = await wakePrompt('group:某群');
   if (ownerPrompt.includes('你是这个群的群主')) ok('群主群提示词正确');
   else bad('群主群提示词缺失');
-  const normalPrompt = await wakePrompt('group:1103046717');
+  const normalPrompt = await wakePrompt('group:某群');
   if (normalPrompt.includes('你是这个群的群主')) bad('普通群误出现群主提示');
   else ok('普通群没有群主提示');
 } catch (error) {

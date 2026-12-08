@@ -739,6 +739,8 @@ server.tool(
       if (action === 'card') {
         const gid = requireOwnerGroup(key);
         const uid = Number(userId);
+        if (!Number.isSafeInteger(uid) || uid <= 0) return fail('card 需要合法的 userId');
+        if (String(uid) === String(cfg.ownerQQ)) return fail('不能改主人的名片');
         const text = String(card || '').slice(0, 30);
         await onebot('set_group_card', { group_id: gid, user_id: uid, card: text });
         return { content: [{ type: 'text', text: text ? `已把 ${uid} 的名片改成「${text}」` : `已清空 ${uid} 的名片` }] };
@@ -1149,6 +1151,35 @@ server.tool(
     }
   }
 );
+
+if (cfg.socialV2?.tools?.sendMessage !== false) {
+server.tool(
+  'qq_send_choice',
+  '从 2~4 个候选说法里挑一个发出去（一次调用，不额外重发上下文）。桥接会挑“最不像你最近复读”的那个（避开你最近常用的开头，如“行，”“那我”）。'
+    + '想换个说法、怕又用同一个开头时用它；返回里会带 chosen，告诉你实际发出去的是哪句。候选要短，像正常打字。',
+  {
+    key: z.string().describe('group:群号 或 private:QQ号'),
+    token: z.string().describe('唤醒提示里的【会话令牌】'),
+    candidates: z.array(z.string()).min(2).max(4).describe('2~4 个候选说法，每条都要能直接发出去'),
+    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（可选）'),
+    atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊可选）')
+  },
+  async ({ key, token, candidates, replyToMessageId, atUserId }) => {
+    try {
+      const data = await agentApi('/api/socialV2/send-message', {
+        method: 'POST',
+        body: JSON.stringify({ key, candidates, replyToMessageId, atUserId: atUserId ?? null }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 300000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+}
 
 if (cfg.socialV2?.tools?.sendPoke !== false) {
   server.tool(
@@ -1748,8 +1779,10 @@ server.tool(
         return await _applyAvatar(Buffer.from(img.data, 'base64'), `消息里的第 ${idx + 1} 张图`);
       }
       if (action === 'draw') {
-        const buf = _drawAvatarBuffer({ seed: seed ?? Date.now() % 100000, palette: palette ?? [], motif: motif ?? 'bubbles' });
-        return await _applyAvatar(buf, `自己画了一张（seed=${seed ?? '随机'}，motif=${motif ?? 'bubbles'}）`);
+        const usedSeed = seed ?? (Date.now() % 100000);
+        const usedMotif = motif ?? 'bubbles';
+        const buf = _drawAvatarBuffer({ seed: usedSeed, palette: palette ?? [], motif: usedMotif });
+        return await _applyAvatar(buf, `自己画了一张（seed=${usedSeed}，motif=${usedMotif}）`);
       }
       throw new Error('未知 action：' + action);
     } catch (error) {

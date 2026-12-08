@@ -92,7 +92,18 @@ for (const f of files) {
 // 5) 运行期健康
 {
   const log = fs.readFileSync('state/bridge.log', 'utf8').split('\n').slice(-4000).join('\n');
-  const err = (log.match(/⚠️ agent 处理出错/g) || []).length;
+  // 只看最近 2 小时：旧错误已经被重试/重启消化，不该让自检永久变红。
+  // 日志只有 HH:MM:SS，没有日期；用“环形时间差”判断，跨午夜也正确。
+  const nowSec = (() => { const d = new Date(); return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); })();
+  const toSec = (hms) => { const [h, m, s] = hms.split(':').map(Number); return h * 3600 + m * 60 + s; };
+  const recentLines = log.split('\n').filter((line) => {
+    const m = /^([0-2]\d:[0-5]\d:[0-5]\d)/.exec(line.trim());
+    if (!m) return false;
+    const diff = (nowSec - toSec(m[1]) + 86400) % 86400;
+    return diff <= 2 * 3600;
+  }).join('\n');
+  if (!recentLines.trim()) bad('运行期：日志最近两小时为空（可能刚轮转，需人工确认）');
+  const err = (recentLines.match(/⚠️ agent 处理出错/g) || []).length;
   if (err === 0) ok('运行期：最近日志无 agent 报错');
   else bad('运行期：最近日志有 agent 报错', err + ' 次');
   const activity = fs.readFileSync('state/qq-activity.log', 'utf8').split('\n').slice(-400).join('\n');
@@ -100,10 +111,10 @@ for (const f of files) {
   else ok('运行期：最近无发送失败');
 }
 
-// 6) 包内脱敏（1.13 测试版）
+// 6) 包内脱敏（1.14 测试版）
 {
-  const pkg = 'D:/QQ鱼省钱经验/QQ一键包-1.13测试版';
-  if (!fs.existsSync(pkg)) ok('打包：1.13 测试版不存在（跳过）');
+  const pkg = 'D:/QQ鱼省钱经验/QQ一键包-1.14测试版';
+  if (!fs.existsSync(pkg)) ok('打包：1.14 测试版不存在（跳过）');
   else {
     const hits = [];
     const walk = (dir) => {
@@ -114,14 +125,14 @@ for (const f of files) {
         if (st.size > 2e6) continue;
         if (!/\.(js|mjs|json|md|ps1|yml)$/.test(name)) continue;
         const t = fs.readFileSync(p, 'utf8');
-        for (const id of ['123456789', '123456789', '1968953975', '123456789']) {
+        for (const id of ['123456789', '123456789', '123456789', '123456789']) {
           if (t.includes(id)) hits.push(path.relative(pkg, p) + ':' + id);
         }
       }
     };
     walk(pkg);
-    if (hits.length === 0) ok('打包：1.13 测试版无个人 QQ/群号');
-    else bad('打包：1.13 测试版残留个人号码', hits.slice(0, 5).join(', '));
+    if (hits.length === 0) ok('打包：1.14 测试版无个人 QQ/群号');
+    else bad('打包：1.14 测试版残留个人号码', hits.slice(0, 5).join(', '));
   }
 }
 

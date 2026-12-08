@@ -74,28 +74,27 @@ export function createRelations({ root, log = () => {} }) {
     return rec;
   }
 
-  function pushNote(list, text) {
+  function pushNote(list, text, key = '') {
     const t = String(text || '').trim().slice(0, 80);
     if (!t) return;
-    if (list.includes(t)) return;
-    list.push(t);
+    if (list.some((x) => (typeof x === 'string' ? x : x?.text) === t && (typeof x === 'string' || String(x?.key || '') === String(key || '')))) return;
+    list.push({ text: t, key: String(key || ''), at: Date.now() });
     if (list.length > MAX_NOTES) list.splice(0, list.length - MAX_NOTES);
   }
 
   /** 她主动记录：tone/avoid/stance 或 open loop */
-  function update(uid, { kind = 'tone', text = '', close = false } = {}) {
+  function update(uid, { kind = 'tone', text = '', close = false, key = '' } = {}) {
     const rec = load(uid);
     if (!rec) return { ok: false, error: 'uid 无效' };
     const t = String(text || '').trim().slice(0, 80);
     if (!t) return { ok: false, error: 'text 为空' };
-    rec.lastSeen = Math.max(Number(rec.lastSeen) || 0, rec.lastSeen || 0);
-    if (kind === 'tone') pushNote(rec.tone, t);
-    else if (kind === 'avoid') pushNote(rec.avoid, t);
-    else if (kind === 'stance') pushNote(rec.stance, t);
+    if (kind === 'tone') pushNote(rec.tone, t, key);
+    else if (kind === 'avoid') pushNote(rec.avoid, t, key);
+    else if (kind === 'stance') pushNote(rec.stance, t, key);
     else if (kind === 'loop') {
-      if (close) rec.loops = rec.loops.filter((l) => String(l?.text || '') !== t);
-      else if (!rec.loops.some((l) => l?.text === t)) {
-        rec.loops.push({ text: t, at: Date.now() });
+      if (close) rec.loops = rec.loops.filter((l) => !(String(l?.text || '') === t && String(l?.key || '') === String(key || '')));
+      else if (!rec.loops.some((l) => l?.text === t && String(l?.key || '') === String(key || ''))) {
+        rec.loops.push({ text: t, key: String(key || ''), at: Date.now() });
         if (rec.loops.length > MAX_LOOPS) rec.loops = rec.loops.slice(-MAX_LOOPS);
       }
     } else return { ok: false, error: 'kind 无效' };
@@ -113,12 +112,22 @@ export function createRelations({ root, log = () => {} }) {
     const names = rec.names.length ? `（${rec.names.slice(-2).join(' / ')}）` : '';
     const gap = gapDays <= 0 ? '今天出现过' : gapDays === 1 ? '昨天出现过' : `上次出现 ${gapDays} 天前`;
     lines.push(`${gap}${names}，共见过 ${rec.count} 次`);
-    if (rec.tone.length) lines.push(`印象：${rec.tone.slice(-2).join('；')}`);
-    if (rec.avoid.length) lines.push(`注意：${rec.avoid.slice(-2).join('；')}`);
-    if (rec.stance.length) lines.push(`你在这个人面前：${rec.stance.slice(-2).join('；')}`);
-    if (rec.loops.length) {
-      const loops = rec.loops.slice(-3).map((l) => `${l.text}（${Math.floor((Date.now() - Number(l.at || 0)) / 86400000)} 天前）`);
-      lines.push(`未闭合：${loops.join('；')}`);
+    // 备注按“记录时的会话”隔离：群 A 记的不会出现在群 B / 私聊；
+    // 旧版没有 key 的字符串备注只当私聊内容，避免历史数据串群。
+    const pick = (list) => (list || []).filter((x) => {
+      if (typeof x === 'string') return String(key || '').startsWith('private:');
+      return String(x?.key || '') === String(key || '');
+    });
+    const notes = (list) => pick(list).map((x) => (typeof x === 'string' ? x : x.text));
+    const tone = notes(rec.tone).slice(-2);
+    const avoid = notes(rec.avoid).slice(-2);
+    const stance = notes(rec.stance).slice(-2);
+    if (tone.length) lines.push(`印象：${tone.join('；')}`);
+    if (avoid.length) lines.push(`注意：${avoid.join('；')}`);
+    if (stance.length) lines.push(`你在这个人面前：${stance.join('；')}`);
+    const loops = pick(rec.loops).slice(-3);
+    if (loops.length) {
+      lines.push(`未闭合：${loops.map((l) => `${l.text}（${Math.floor((Date.now() - Number(l.at || 0)) / 86400000)} 天前）`).join('；')}`);
     }
     const reunion = gapDays >= daysLimit ? `他已经 ${gapDays} 天没来了，可以自然接一句` : '';
     return lines.join('\n') + (reunion ? `\n${reunion}` : '');
