@@ -423,6 +423,32 @@ export function createLongMemory({ root, log = () => {} }) {
     return { ok: true, record: rec };
   }
 
+  /** 把一条被衰减/过期隐藏的记忆恢复出来；可回滚（2026-12-08） */
+  function restore(id, convKey = '') {
+    const rec = index.get(String(id || '').trim());
+    if (!rec) return { ok: false, error: '没有这条记忆' };
+    if (convKey && rec.convKey && String(rec.convKey) !== String(convKey)) return { ok: false, error: '这条记忆不属于当前会话' };
+    if (!rec.superseded) return { ok: false, error: '这条没有被隐藏，不需要恢复' };
+    const reason = String(rec.supersededReason || '');
+    if (rec.mergedInto || rec.supersededBy) return { ok: false, error: '这条是被合并/替换的，请用 unmerge' };
+    if (reason && reason !== 'decay' && reason !== 'expired') return { ok: false, error: '这条是手动作废的，不能自动恢复' };
+    delete rec.superseded;
+    delete rec.supersededAt;
+    delete rec.supersededReason;
+    rec.priority = Math.max(Number(rec.priority) || 1, 30);
+    rec.updatedAt = nowIso();
+    persistIndex();
+    return { ok: true, record: rec };
+  }
+
+  function unpin(id) {
+    const rec = index.get(String(id || '').trim());
+    if (!rec) return { ok: false, error: '没有这条记忆' };
+    rec.pinned = false;
+    persistIndex();
+    return { ok: true, record: rec };
+  }
+
   function pin(id) {
     const rec = index.get(String(id || '').trim());
     if (!rec) return null;
@@ -551,5 +577,5 @@ export function createLongMemory({ root, log = () => {} }) {
 
   load();
 
-  return { note, search, get, pin, topTitles, decay, dream, stats, due, upcoming, questions, markFired, markAsked, lowTrust, mergeInto, expireEvents, unmerge, reload: load, _index: index };
+  return { note, search, get, pin, topTitles, decay, dream, stats, due, upcoming, questions, markFired, markAsked, restore, unpin, lowTrust, mergeInto, expireEvents, unmerge, reload: load, _index: index };
 }

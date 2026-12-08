@@ -7471,6 +7471,20 @@ async function main() {
           sendJson(res, res.ok ? 200 : 400);
           return;
         }
+        if (req.method === 'POST' && url.pathname === '/api/memory/restore') {
+          const body = await readBody();
+          const key = String(body.key ?? '').trim();
+          if (req.headers['x-agent-token'] && key && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
+          const res = longMemory.restore(body.id, key);
+          sendJson(res.ok ? { ok: true, id: res.record.id } : { ok: false, error: res.error }, res.ok ? 200 : 400);
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/api/memory/unpin') {
+          const body = await readBody();
+          const res = longMemory.unpin(body.id);
+          sendJson(res.ok ? { ok: true, id: res.record.id } : { ok: false, error: res.error }, res.ok ? 200 : 400);
+          return;
+        }
         if (req.method === 'POST' && url.pathname === '/api/memory/fire') {
           const body = await readBody();
           const key = String(body.key ?? '').trim();
