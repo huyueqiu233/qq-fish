@@ -6,7 +6,7 @@ import path from 'node:path';
 import { validateFetchUrl } from './safe-fetch.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_RESPONSE_CHARS = 20000;
+const MAX_RESPONSE_CHARS = 8000;
 const TIMEOUT_MS = 15000;
 const RATE_LIMIT = 5;
 const RATE_WINDOW_MS = 60 * 1000;

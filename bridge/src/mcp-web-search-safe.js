@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { safeFetch } from './safe-fetch.js';
 import { webPost, loadAllowHosts, allowHostsFile } from './web-post.js';
+import { sliceWindow } from './text-window.js';
 import { webSearch } from './web-search.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -74,14 +75,43 @@ server.tool(
   }
 );
 
+// 抓取结果短缓存：翻页时不重复下载同一页
+const fetchCache = new Map(); // url -> { body, statusCode, truncated, at }
+const FETCH_CACHE_TTL = 10 * 60 * 1000;
+const FETCH_CACHE_MAX = 20;
+
 server.tool(
   'web_fetch',
-  '只读抓取 HTTP(S) 网页正文，返回纯文本/HTML 前 50000 字符。禁止访问内网/本机地址，不执行任何本地操作。',
-  { url: z.string().describe('要抓取的 http(s) URL') },
-  async ({ url }) => {
+  '只读抓取 HTTP(S) 网页正文。每次最多返回 6000 字符（避免一次塞满上下文）；还有更多内容时返回 nextOffset，传 offset 继续读下一页。禁止访问内网/本机地址。',
+  {
+    url: z.string().describe('要抓取的 http(s) URL'),
+    offset: z.number().optional().describe('从第几个字符开始（默认 0；用上一次返回的 nextOffset 继续）')
+  },
+  async ({ url, offset }) => {
     try {
-      const result = await safeFetch(url);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      const key = String(url);
+      let cached = fetchCache.get(key);
+      if (!cached || Date.now() - cached.at > FETCH_CACHE_TTL) {
+        const result = await safeFetch(url);
+        cached = { body: result.body || '', statusCode: result.statusCode, truncated: result.truncated, at: Date.now() };
+        fetchCache.set(key, cached);
+        if (fetchCache.size > FETCH_CACHE_MAX) {
+          const oldest = [...fetchCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+          if (oldest) fetchCache.delete(oldest[0]);
+        }
+      }
+      const win = sliceWindow(cached.body, offset, 6000);
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            url, statusCode: cached.statusCode, truncatedBySource: !!cached.truncated,
+            total: win.total, offset: win.offset, nextOffset: win.nextOffset,
+            done: win.done, text: win.text,
+            note: win.done ? '已到结尾' : '还有更多内容：用 offset=' + win.nextOffset + ' 继续读',
+          }, null, 2),
+        }],
+      };
     } catch (error) {
       return {
         content: [{ type: 'text', text: `抓取失败：${error?.message ?? error}` }],
